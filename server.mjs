@@ -51,7 +51,7 @@ const host = process.env.HOST || '0.0.0.0';
 // or under public/ (Vite convention). Requests are resolved against both.
 const staticRoots = [root, path.join(root, 'public')];
 const DEFAULT_AI_TUNNEL_BASE_URL = 'https://api.aitunnel.ru/v1';
-const DEFAULT_AI_TUNNEL_MODEL = 'gpt-5.4-mini';
+const DEFAULT_AI_TUNNEL_MODEL = 'gpt-6-luna';
 const DEFAULT_ELEVENLABS_MODEL_ID = 'eleven_multilingual_v2';
 const DEFAULT_ELEVENLABS_VOICE_ID = '21m00Tcm4TlvDq8ikWAM';
 
@@ -458,6 +458,132 @@ function stripUndefined(value) {
   );
 }
 
+// Сколько ждать реплику модели (AI_TIMEOUT_MS). Раньше ожидание не ограничивалось.
+const AI_TIMEOUT_MS = Math.max(5000, Number(process.env.AI_TIMEOUT_MS) || 30000);
+
+// Глубина рассуждения gpt-5/gpt-6 (reasoning_effort); 'off' — не передавать. Без неё модель
+// рассуждает без нужды долго, а платится каждый токен.
+const AI_REASONING_EFFORT = (() => {
+  const value = String(process.env.AI_REASONING_EFFORT ?? 'low').trim().toLowerCase();
+  return value && value !== 'off' ? value : null;
+})();
+
+// Предохранитель: после AI_MAX_FAILURES платных неудач подряд (таймаут, обрыв, пустой или
+// нечитаемый ответ) NPC отвечают локальными репликами AI_PAUSE_MS, каждая следующая пауза
+// вдвое дольше (до 6 ч), и модель не вызывается.
+const AI_MAX_FAILURES = Math.max(1, Number(process.env.AI_MAX_FAILURES || 3));
+const AI_PAUSE_MS = Math.max(0, Number(process.env.AI_PAUSE_MS || 10 * 60_000));
+const aiGuard = { failures: 0, pauses: 0, pausedUntil: 0 };
+
+function notePaidFailure(reason) {
+  aiGuard.failures += 1;
+  if (aiGuard.failures < AI_MAX_FAILURES) return;
+  aiGuard.failures = 0;
+  aiGuard.pauses += 1;
+  const pauseMs = Math.min(AI_PAUSE_MS * 2 ** (aiGuard.pauses - 1), 6 * 60 * 60_000);
+  aiGuard.pausedUntil = Date.now() + pauseMs;
+  console.warn(`[ai] ${AI_MAX_FAILURES} paid failures in a row (last: ${reason}) — AI paused for ${Math.round(pauseMs / 60_000)} min`);
+}
+
+function notePaidSuccess() {
+  aiGuard.failures = 0;
+  aiGuard.pauses = 0;
+}
+
+// Один вызов модели. Отказ из-за параметра (HTTP 400) бесплатен — запрос повторяется без него.
+// Если модель приняла запрос, AI Tunnel берёт деньги даже тогда, когда ответа не дождались,
+// поэтому таймаут и обрыв не повторяются.
+async function requestDialogueText(endpoint, apiKey, body) {
+  let tokenField = 'max_tokens';
+  let effort = AI_REASONING_EFFORT;
+  let temperature = body.temperature;
+  let responseFormat = body.response_format;
+  for (;;) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+    let remoteResponse;
+    let bodyText;
+    try {
+      remoteResponse = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        signal: controller.signal,
+        body: JSON.stringify(stripUndefined({
+          ...body,
+          temperature,
+          response_format: responseFormat,
+          [tokenField]: 1200,
+          ...(effort ? { reasoning_effort: effort } : {}),
+        })),
+      });
+      bodyText = await remoteResponse.text();
+    } catch (error) {
+      const reason = error?.name === 'AbortError'
+        ? `no answer within ${Math.round(AI_TIMEOUT_MS / 1000)} s`
+        : error?.message || String(error);
+      notePaidFailure(reason);
+      throw new Error(`AI engine stopped: ${reason}`);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!remoteResponse.ok) {
+      if (remoteResponse.status === 400) {
+        if (tokenField === 'max_tokens' && /max_completion_tokens/.test(bodyText)) {
+          tokenField = 'max_completion_tokens';
+          continue;
+        }
+        if (effort && /reasoning/i.test(bodyText)) {
+          effort = null;
+          continue;
+        }
+        if (temperature !== undefined && /temperature/i.test(bodyText)) {
+          temperature = undefined;
+          continue;
+        }
+        if (responseFormat && /response_format/i.test(bodyText)) {
+          responseFormat = undefined;
+          continue;
+        }
+      }
+      throw new Error(`AI engine ${remoteResponse.status}: ${bodyText.slice(0, 300)}`);
+    }
+
+    let data;
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      notePaidFailure('answer is not JSON');
+      throw new Error('AI engine answer is not JSON');
+    }
+    const content = String(data?.choices?.[0]?.message?.content || '').trim();
+    if (!content) {
+      notePaidFailure('empty reply');
+      throw new Error(`AI engine returned an empty reply (finish_reason: ${data?.choices?.[0]?.finish_reason || '?'})`);
+    }
+    return content;
+  }
+}
+
+// Реплика из ответа: JSON-объект (можно в ```-ограде или с текстом вокруг) или просто текст.
+function parseDialogueContent(content) {
+  const match = content.match(/\{[\s\S]*\}/);
+  if (match) {
+    try {
+      const parsed = JSON.parse(match[0]);
+      if (parsed && typeof parsed.reply === 'string' && parsed.reply.trim()) return parsed;
+    } catch {
+      // ниже — как простой текст
+    }
+  }
+  const plain = content.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+  if (plain && !/^[[{]/.test(plain)) return { reply: plain };
+  return null;
+}
+
 async function callRemoteDialogue(input, fallback) {
   const baseUrl =
     process.env.AI_TUNNEL_BASE_URL ||
@@ -494,43 +620,34 @@ async function callRemoteDialogue(input, fallback) {
     'animationKeywords must be 1-3 calm Mixamo hints like talking at watercooler, thinking, waving, standing greeting, pointing forward, acknowledging, thankful.',
   ].join(' ');
 
-  const remoteResponse = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(stripUndefined({
-      model,
-      messages: [
-        { role: 'system', content: system },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            npc: input.npc || {},
-            message: input.message || '',
-            recentHistory: input.history || [],
-          }),
-        },
-      ],
-      response_format: { type: 'json_object' },
-      temperature: 0.7,
-    })),
+  if (aiGuard.pausedUntil > Date.now()) {
+    return null;
+  }
+
+  const content = await requestDialogueText(endpoint, apiKey, {
+    model,
+    messages: [
+      { role: 'system', content: system },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          npc: input.npc || {},
+          message: input.message || '',
+          recentHistory: input.history || [],
+        }),
+      },
+    ],
+    response_format: { type: 'json_object' },
+    temperature: 0.7,
   });
-
-  if (!remoteResponse.ok) {
-    throw new Error(`AI engine ${remoteResponse.status}: ${await remoteResponse.text()}`);
+  const parsed = parseDialogueContent(content);
+  if (!parsed) {
+    console.warn(`[ai] unreadable reply: ${content.replace(/\s+/g, ' ').slice(0, 300)}`);
+    notePaidFailure('unreadable reply');
+    throw new Error('AI engine did not return a usable reply');
   }
-
-  const data = await remoteResponse.json();
-  const content = data?.choices?.[0]?.message?.content || '';
-  const match = content.match(/\{[\s\S]*\}/);
-
-  if (!match) {
-    throw new Error('AI engine did not return JSON');
-  }
-
-  return normalizeDialoguePayload({ ...JSON.parse(match[0]), source: 'remote' }, fallback);
+  notePaidSuccess();
+  return normalizeDialoguePayload({ ...parsed, source: 'remote' }, fallback);
 }
 
 async function handleDialogue(request, response) {
